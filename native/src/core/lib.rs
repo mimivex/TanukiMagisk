@@ -172,6 +172,8 @@ pub mod ffi {
         fn fork_dont_care() -> i32;
         fn set_nice_name(name: Utf8CStrRef);
         fn update_deny_flags(uid: i32, process: &str, flags: &mut u32);
+        fn update_external_zygisk_flags(uid: i32, process: &str, flags: &mut u32);
+        fn sulist_blocks_uid(uid: i32) -> bool;
         fn initialize_denylist();
         fn switch_mnt_ns(pid: i32) -> i32;
         fn exec_root_shell(client: i32, pid: i32, req: &mut SuRequest, mode: MntNsMode);

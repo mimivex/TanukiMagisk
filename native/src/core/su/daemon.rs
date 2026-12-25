@@ -2,7 +2,7 @@ use super::connect::SuAppContext;
 use super::db::RootSettings;
 use crate::daemon::{AID_APP_START, AID_ROOT, AID_SHELL, MagiskD, to_app_id, to_user_id};
 use crate::db::{DbSettings, MultiuserMode, RootAccess};
-use crate::ffi::{SuPolicy, SuRequest, exec_root_shell};
+use crate::ffi::{SuPolicy, SuRequest, exec_root_shell, sulist_blocks_uid};
 use crate::socket::IpcRead;
 use base::{LoggedResult, ResultExt, WriteExt, debug, error, exit_on_error, libc, warn};
 use std::os::fd::IntoRawFd;
@@ -243,6 +243,10 @@ impl MagiskD {
             } else if to_app_id(uid) == to_app_id(mgr_uid) {
                 // If it's the manager, allow it silently
                 return Ok(Arc::new(SuInfo::allow(uid)));
+            }
+
+            if sulist_blocks_uid(uid) {
+                return Ok(Arc::new(SuInfo::deny(uid)));
             }
 
             // Check user root access settings

@@ -72,6 +72,8 @@ void update_sulist_config(bool enable);
 // ("Add recommended") clears the tombstones first.
 void seed_recommended(bool full_request);
 bool is_uid_on_list(int uid);
+bool has_isolated_entries();
+int match_deny_target_by_comm(int uid, std::string_view comm, std::string &matched);
 void rescan_apps();
 void crawl_procfs(const std::function<bool(int)> &fn);
 

@@ -6,7 +6,7 @@ use base::{
     debug, info, libc, parse_mount_info, warn,
 };
 use libc::{c_uint, dev_t, major};
-use nix::mount::MsFlags;
+use nix::mount::{MsFlags, mount};
 use nix::sys::stat::{Mode, SFlag, mknod};
 use num_traits::AsPrimitive;
 use std::cmp::Ordering::{Greater, Less};
@@ -352,6 +352,15 @@ pub fn revert_unmount(pid: i32) {
         if switch_mnt_ns(pid) != 0 {
             return;
         }
+        // Keep mount detach local to the target namespace
+        mount(
+            None::<&Utf8CStr>,
+            cstr!("/"),
+            None::<&Utf8CStr>,
+            MsFlags::MS_SLAVE | MsFlags::MS_REC,
+            None::<&Utf8CStr>,
+        )
+        .ok();
         debug!("denylist: handling PID=[{}]", pid);
     }
 
@@ -366,12 +375,14 @@ pub fn revert_unmount(pid: i32) {
     // files: the tmpfs and every bind mount from it share that source.
     for info in parse_mount_info("self") {
         let kitsu_match = info.source == "magisk"
+            || info.source == "worker"
             || info.source == EARLYMNTNAME
             || info.root.starts_with("/adb")
             || info.root.starts_with("/data/adb")
             || info.target.starts_with("/data/adb")
             || info.target.starts_with("/debug_ramdisk")
             || info.target.starts_with("/product/bin")
+            || info.target == "/system/etc/hosts"
             || ((info.target == "/system/lib" || info.target == "/system/lib64")
                 && info.fs_type == "tmpfs");
         if kitsu_match {

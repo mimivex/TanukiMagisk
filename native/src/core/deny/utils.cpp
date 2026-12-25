@@ -861,10 +861,20 @@ void initialize_denylist() {
     seed_recommended(false);
 }
 
+static int get_manager_app_id(int uid) {
+    int user = to_user_id(uid);
+    int mgr_uid = MagiskD::Get().get_manager_uid(user);
+    if (mgr_uid < 0 && user != 0)
+        mgr_uid = MagiskD::Get().get_manager_uid(0);
+    return mgr_uid < 0 ? -1 : to_app_id(mgr_uid);
+}
+
 bool is_uid_on_list(int uid) {
     mutex_guard lock(data_lock);
     if (!ensure_data())
         return false;
+    if (app_id_to_pkgs.empty())
+        rescan_apps_unlocked();
     auto it = app_id_to_pkgs.find(to_app_id(uid));
     // double check
     if (it == app_id_to_pkgs.end())
@@ -874,6 +884,87 @@ bool is_uid_on_list(int uid) {
             return true;
     }
     return false;
+}
+
+bool has_isolated_entries() {
+    mutex_guard lock(data_lock);
+    if (!ensure_data())
+        return false;
+    auto it = pkg_to_procs.find(ISOLATED_MAGIC);
+    return it != pkg_to_procs.end() && !it->second.empty();
+}
+
+bool sulist_blocks_uid(int uid) {
+    if (!denylist_enforced.load() || !sulist_enabled.load())
+        return false;
+    int app_id = to_app_id(uid);
+    if (app_id < 10000)
+        return false;
+    int manager_app_id = get_manager_app_id(uid);
+    if (manager_app_id >= 0 && app_id == manager_app_id)
+        return false;
+    if (app_id >= 90000)
+        return true;
+    return !is_uid_on_list(uid);
+}
+
+static bool comm_matches_proc(string_view proc, string_view comm) {
+    // Match AOSP zygote SetThreadName 15-byte truncation
+    if (proc.size() <= 15)
+        return proc == comm;
+    if (comm.size() != 15)
+        return false;
+    bool has_dot = proc.find('.') != string_view::npos;
+    bool has_at = proc.find('@') != string_view::npos;
+    if (has_dot && !has_at)
+        return proc.ends_with(comm);
+    return proc.starts_with(comm);
+}
+
+int match_deny_target_by_comm(int uid, string_view comm, string &matched) {
+    mutex_guard lock(data_lock);
+    if (!ensure_data())
+        return 0;
+    if (app_id_to_pkgs.empty())
+        rescan_apps_unlocked();
+
+    int app_id = to_app_id(uid);
+    int manager_app_id = get_manager_app_id(uid);
+    if (manager_app_id >= 0 && app_id == manager_app_id) {
+        matched = string(MagiskD::Get().get_manager_package(to_user_id(uid)));
+        if (matched.empty() && to_user_id(uid) != 0)
+            matched = string(MagiskD::Get().get_manager_package(0));
+        return sulist_enabled ? 1 : 0;
+    }
+
+    if (app_id >= 90000) {
+        auto it = pkg_to_procs.find(ISOLATED_MAGIC);
+        if (it == pkg_to_procs.end() || it->second.empty())
+            return 0;
+        // Wait for full cmdline on isolated processes
+        return -1;
+    }
+
+    auto it = app_id_to_pkgs.find(app_id);
+    if (it == app_id_to_pkgs.end())
+        return 0;
+
+    for (const auto &pkg : it->second) {
+        auto list = pkg_to_procs.find(pkg);
+        if (list == pkg_to_procs.end() || list->second.empty())
+            continue;
+        for (const auto &proc : list->second) {
+            if (comm_matches_proc(proc, comm)) {
+                matched = proc;
+                return 1;
+            }
+        }
+        if (comm_matches_proc(pkg, comm)) {
+            matched = string(pkg);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 bool is_deny_target(int uid, string_view process, int max_len) {
@@ -892,8 +983,8 @@ bool is_deny_target(int uid, string_view process, int max_len) {
     // Match the manager by app id, not the data-dir scan, so SuList cannot lock
     // it out before /data/user is visible. Pre-unlock the lookup returns -1,
     // which is harmless since the manager only starts afterwards.
-    int manager_app_id = MagiskD::Get().get_manager_uid(0);
-    if (app_id == manager_app_id)
+    int manager_app_id = get_manager_app_id(uid);
+    if (manager_app_id >= 0 && app_id == manager_app_id)
         return sulist_enabled ? true : false;
 
     if (app_id >= 90000) {
@@ -963,5 +1054,25 @@ void update_deny_flags(int uid, rust::Str process, uint32_t &flags) {
     }
     if (denylist_enforced) {
         flags |= +ZygiskStateFlags::DenyListEnforced;
+    }
+}
+
+void update_external_zygisk_flags(int uid, rust::Str process, uint32_t &flags) {
+    string_view proc{ process.begin(), process.end() };
+    if (sulist_enabled) {
+        int app_id = to_app_id(uid);
+        if (uid == 0 || app_id == WEBVIEW_ZYGOTE_UID ||
+            (app_id == 1000 && proc == "system_server")) {
+            return;
+        }
+        bool target = is_deny_target(uid, proc);
+        // Leave DenyListEnforced clear so external providers only unmount when configured
+        if (target) {
+            flags |= +ZygiskStateFlags::ProcessGrantedRoot;
+        } else {
+            flags |= +ZygiskStateFlags::ProcessOnDenyList;
+        }
+    } else if (is_deny_target(uid, proc)) {
+        flags |= +ZygiskStateFlags::ProcessOnDenyList;
     }
 }

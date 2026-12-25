@@ -5,15 +5,16 @@ use crate::consts::{
 };
 use crate::db::Sqlite3;
 use crate::ffi::{
-    DbEntryKey, ModuleInfo, RequestCode, RespondCode, denylist_handler, fork_dont_care,
-    get_magisk_tmp, hide_handler, scan_deny_apps, set_nice_name,
+    DbEntryKey, ModuleInfo, RequestCode, RespondCode, ZygiskRequest, ZygiskStateFlags,
+    denylist_handler, fork_dont_care, get_magisk_tmp, hide_handler, scan_deny_apps,
+    set_nice_name, update_external_zygisk_flags,
 };
 use crate::logging::{android_logging, magisk_logging, setup_logfile, start_log_daemon};
 use crate::module::remove_modules;
 use crate::package::ManagerInfo;
 use crate::resetprop::{get_prop, set_prop};
 use crate::selinux::restore_tmpcon;
-use crate::socket::{IpcRead, IpcWrite};
+use crate::socket::{IpcRead, IpcWrite, UnixSocketExt};
 use crate::su::SuInfo;
 use crate::thread::ThreadPool;
 use crate::zygisk::ZygiskState;
@@ -167,8 +168,7 @@ impl MagiskD {
                     self.reboot();
                 }
             }
-            // The internal ZYGISK protocol only exists while Zygisk is
-            // enabled; with the flag off the connection is dropped.
+            // Built-in Zygisk handles the full protocol; external loaders still query GetInfo.
             RequestCode::ZYGISK => {
                 // A restarted magiskd never ran post-fs-data, the only other
                 // place that latches the flag. By the time any Zygisk client
@@ -182,10 +182,41 @@ impl MagiskD {
                 }
                 if self.zygisk_enabled.load(Ordering::Relaxed) {
                     self.zygisk_handler(client);
+                } else {
+                    self.external_zygisk_handler(client);
                 }
             }
             _ => {}
         }
+    }
+
+    fn external_zygisk_handler(&self, mut client: UnixStream) {
+        let _ = || -> LoggedResult<()> {
+            let code = ZygiskRequest {
+                repr: client.read_decodable()?,
+            };
+            if code == ZygiskRequest::GetInfo {
+                let uid: i32 = client.read_decodable()?;
+                let process: String = client.read_decodable()?;
+                let _is_64_bit: bool = client.read_decodable()?;
+                let mut flags: u32 = 0;
+                update_external_zygisk_flags(uid, &process, &mut flags);
+                if self.get_manager_uid(to_user_id(uid)) == uid {
+                    flags |= ZygiskStateFlags::ProcessIsMagiskApp.repr;
+                }
+                if (flags & ZygiskStateFlags::ProcessOnDenyList.repr) == 0
+                    && self.uid_granted_root(uid)
+                {
+                    flags |= ZygiskStateFlags::ProcessGrantedRoot.repr;
+                }
+                client.write_pod(&flags)?;
+                // Complete v31 GetInfo framing with an empty fd list
+                if (flags & ZygiskStateFlags::ProcessIsMagiskApp.repr) == 0 {
+                    client.send_fds(&[])?;
+                }
+            }
+            Ok(())
+        }();
     }
 
     fn reboot(&self) {

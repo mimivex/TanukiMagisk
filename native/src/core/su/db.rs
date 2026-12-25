@@ -3,7 +3,7 @@ use crate::daemon::{
 };
 use crate::db::DbArg::Integer;
 use crate::db::{MultiuserMode, RootAccess, SqlTable, SqliteResult, SqliteReturn};
-use crate::ffi::{DbValues, SuPolicy};
+use crate::ffi::{DbValues, SuPolicy, sulist_blocks_uid};
 use base::ResultExt;
 use std::sync::Arc;
 
@@ -101,6 +101,9 @@ impl MagiskD {
     pub fn uid_granted_root(&self, mut uid: i32) -> bool {
         if uid == AID_ROOT {
             return true;
+        }
+        if sulist_blocks_uid(uid) {
+            return false;
         }
 
         let cfg = match self.get_db_settings().log() {

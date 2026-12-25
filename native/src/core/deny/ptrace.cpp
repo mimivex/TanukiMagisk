@@ -98,6 +98,25 @@ static map<int, struct stat> zygote_map;
 // PIDs whose forks we follow beyond zygote: currently hyos_spawner
 static set<int> spawner_map;
 
+// Per-PID cache across syscall stops
+struct proc_state {
+    int uid = -1;
+    int ppid = -1;
+    bool is_spawner = false;
+    bool listed_uid = false;
+    bool selinux_done = false;
+    bool ns_isolated = false;
+    struct stat ppid_ns{};
+    char ppid_comm[32]{};
+    char ppid_attr[256]{};
+};
+static map<int, proc_state> proc_states;
+
+static struct stat init_ns{};
+static bool init_ns_valid = false;
+static bool g_selinux_enabled = false;
+static int cached_mgr_app_id = -1;
+
 // HyperOS starts hyos_spawner after the zygotes, so the periodic scan keeps
 // running (slower) until it is found or this deadline passes
 static bool spawner_found = false;
@@ -118,7 +137,6 @@ static bool spawner_deadline_passed() {
 static pid_set attaches;
 
 // other set
-static pid_set allowed;
 static pid_set checked;
 
 /********
@@ -140,29 +158,44 @@ static bool have_32_bit() {
 
 static void detach_pid(int pid, int signal = 0) {
     attaches[pid] = false;
-    allowed[pid] = false;
     checked[pid] = false;
     spawner_map.erase(pid);
+    proc_states.erase(pid);
     ptrace(PTRACE_DETACH, pid, 0, signal);
     PTRACE_LOG("detach\n");
 }
 
 static inline int read_ns(const int pid, struct stat *st) {
     char path[32];
-    sprintf(path, "/proc/%d/ns/mnt", pid);
+    ssprintf(path, sizeof(path), "/proc/%d/ns/mnt", pid);
     return stat(path, st);
+}
+
+static ssize_t read_proc_file(const char *path, char *buf, size_t size) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, buf, size - 1);
+    close(fd);
+    if (n < 0)
+        return -1;
+    buf[n] = '\0';
+    return n;
 }
 
 static int parse_ppid(int pid) {
     char path[32];
-    int ppid;
-    sprintf(path, "/proc/%d/stat", pid);
-    auto stat = open_file(path, "re");
-    if (!stat)
+    char buf[512];
+    ssprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    if (read_proc_file(path, buf, sizeof(buf)) <= 0)
         return -1;
-    // PID COMM STATE PPID .....
-    fscanf(stat.get(), "%*d %*s %*c %d", &ppid);
-
+    // PID (COMM) STATE PPID ...
+    char *rp = strrchr(buf, ')');
+    if (!rp || rp[1] != ' ')
+        return -1;
+    int ppid = -1;
+    if (sscanf(rp + 2, "%*c %d", &ppid) != 1)
+        return -1;
     return ppid;
 }
 
@@ -180,13 +213,7 @@ static bool is_zygote_done() {
 }
 
 static inline bool read_file(const char *file, char *buf, int count) {
-    FILE *fp = fopen(file, "re");
-    if (!fp)
-        return false;
-    fread(buf, count - 1, 1, fp);
-    buf[count - 1] = '\0';
-    fclose(fp);
-    return true;
+    return read_proc_file(file, buf, (size_t) count) >= 0;
 }
 
 static bool check_process(int pid, const char *process, const char *context, const char *exe) {
@@ -400,8 +427,10 @@ static void process_inotify_events() {
             }
             if ((event->wd == data_system_wd && event->len > 0 &&
                  event->name == "packages.xml"sv) ||
-                (event->mask & IN_ATTRIB))
+                (event->mask & IN_ATTRIB)) {
+                cached_mgr_app_id = -1;
                 rescan_apps();
+            }
             need_check = true;
         }
     }
@@ -414,9 +443,11 @@ static void cleanup_monitor() {
     LOGD("proc_monitor: cleaning up\n");
     zygote_map.clear();
     spawner_map.clear();
+    proc_states.clear();
+    init_ns_valid = false;
+    cached_mgr_app_id = -1;
     attaches.reset();
     checked.reset();
-    allowed.reset();
     if (inotify_fd >= 0)
         close(inotify_fd);
     inotify_fd = -1;
@@ -457,72 +488,215 @@ static bool ino_equal(struct stat st, struct stat st2) {
         st.st_ino == st2.st_ino;
 }
 
-static int check_pid(int pid) {
-    char path[128];
-    char cmdline[1024];
-    int uid = -1;
-    int ppid = -1;
-    struct stat st;
-    sprintf(path, "/proc/%d", pid);
-    if (stat(path, &st)) {
-        // Process died unexpectedly, ignore
-        goto not_target;
+static bool read_comm_buf(int pid, char *buf, size_t size) {
+    char path[32];
+    ssprintf(path, sizeof(path), "/proc/%d/comm", pid);
+    ssize_t n = read_proc_file(path, buf, size);
+    if (n < 0) {
+        buf[0] = '\0';
+        return false;
     }
-    uid = st.st_uid;
-    if (uid == 0) {
-        return 0;
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+        buf[--n] = '\0';
+    return true;
+}
+
+static int get_cached_manager_app_id(int user_id) {
+    if (user_id != 0) {
+        int mgr_uid = MagiskD::Get().get_manager_uid(user_id);
+        if (mgr_uid >= 0)
+            return to_app_id(mgr_uid);
     }
-
-    // check cmdline
-    ssprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
-    if (!read_file(path, cmdline, sizeof(cmdline)))
-        // Process died unexpectedly, ignore
-        goto not_target;
-
-    // still zygote
-    if (cmdline == "zygote"sv || cmdline == "zygote32"sv || cmdline == "zygote64"sv ||
-        cmdline == "usap32"sv || cmdline == "usap64"sv || cmdline == "<pre-initialized>"sv)
-        return 0;
-
-    // Ensure ns is separated
-    struct stat ppid_st;
-    ppid = parse_ppid(pid);
-    read_ns(pid, &st);
-    read_ns(ppid, &ppid_st);
-    if (ino_equal(st, ppid_st)) {
-        LOGW("proc_monitor: skip [%s] PID=[%d] PPID=[%d] UID=[%d]\n", cmdline, pid, ppid, uid);
-        goto not_target;
+    if (cached_mgr_app_id < 0) {
+        int mgr_uid = MagiskD::Get().get_manager_uid(0);
+        if (mgr_uid >= 0)
+            cached_mgr_app_id = to_app_id(mgr_uid);
     }
+    return cached_mgr_app_id;
+}
 
-    // SuList keeps the mounts of the listed processes and hides Magisk from
-    // everyone else; MagiskHide does the opposite. Either way the target loses
-    // the Magisk mounts through the same revert.
-    {
-        bool target = is_deny_target(uid, cmdline, 95);
-        if (target == sulist_enabled.load()) {
-            // Under SuList this is a listed app we keep; log it the way
-            // Kitsune logs the apps it positively mounts.
-            if (sulist_enabled.load())
-                LOGI("proc_monitor: [%s] PID=[%d] UID=[%d]\n", cmdline, pid, uid);
-            goto not_target;
-        }
+static bool is_placeholder_cmdline(string_view cmdline) {
+    return cmdline.empty() || cmdline == "zygote"sv || cmdline == "zygote32"sv ||
+           cmdline == "zygote64"sv || cmdline == "usap32"sv || cmdline == "usap64"sv ||
+           cmdline == "<pre-initialized>"sv || cmdline == "hyos_spawner"sv;
+}
+
+static bool is_placeholder_comm(string_view comm) {
+    return comm.empty() || comm == "main"sv || comm == "zygote"sv ||
+           comm == "zygote32"sv || comm == "zygote64"sv || comm == "usap32"sv ||
+           comm == "usap64"sv || comm == "hyos_spawner"sv ||
+           comm == "app_process"sv || comm == "app_process32"sv ||
+           comm == "app_process64"sv || comm == "<pre-initialized>"sv;
+}
+
+static int apply_hide_decision(int pid, int uid, bool target, const char *label) {
+    bool sulist = sulist_enabled.load();
+    if (target == sulist) {
+        // Under SuList this is a listed app we keep; log it the way
+        // Kitsune logs the apps it positively mounts.
+        if (sulist)
+            LOGI("proc_monitor: [%s] PID=[%d] UID=[%d]\n", label, pid, uid);
+        detach_pid(pid);
+        return 1;
     }
 
     // Under SuList every non-listed app is stripped here, which floods the
     // log; keep it at debug level. MagiskHide still reports the denylisted
     // set at INFO.
-    if (sulist_enabled.load())
-        LOGD("proc_monitor: [%s] PID=[%d] UID=[%d]\n", cmdline, pid, uid);
+    if (sulist)
+        LOGD("proc_monitor: [%s] PID=[%d] UID=[%d]\n", label, pid, uid);
     else
-        LOGI("proc_monitor: [%s] PID=[%d] UID=[%d]\n", cmdline, pid, uid);
-    detach_pid(pid);
+        LOGI("proc_monitor: [%s] PID=[%d] UID=[%d]\n", label, pid, uid);
+
+    // Stop tracee before detaching so it cannot race revert_daemon
     kill(pid, SIGSTOP);
+    detach_pid(pid);
     revert_daemon(pid);
     return 1;
+}
 
-not_target:
-    detach_pid(pid);
-    return 1;
+static int check_pid(int pid, int init_uid) {
+    auto detach = [&]() -> int {
+        detach_pid(pid);
+        return 1;
+    };
+
+    char path[64];
+    auto it = proc_states.find(pid);
+    if (it == proc_states.end()) {
+        int uid = init_uid;
+        if (uid < 0) {
+            struct stat st{};
+            ssprintf(path, sizeof(path), "/proc/%d", pid);
+            if (stat(path, &st) != 0)
+                return detach();
+            uid = (int) st.st_uid;
+            if (uid == 0)
+                return 0;
+        }
+
+        int app_id = to_app_id(uid);
+        int user_id = to_user_id(uid);
+        int mgr_app_id = get_cached_manager_app_id(user_id);
+        if (mgr_app_id >= 0 && app_id == mgr_app_id) {
+            if (sulist_enabled.load()) {
+                string pkg = string(MagiskD::Get().get_manager_package(user_id));
+                if (pkg.empty() && user_id != 0)
+                    pkg = string(MagiskD::Get().get_manager_package(0));
+                return apply_hide_decision(pid, uid, true, pkg.empty() ? "manager" : pkg.c_str());
+            }
+            return detach();
+        }
+
+        bool listed_uid = (app_id >= 90000) ? has_isolated_entries() : is_uid_on_list(uid);
+        if (!sulist_enabled.load() && !listed_uid)
+            return detach();
+
+        int ppid = parse_ppid(pid);
+        if (ppid <= 0)
+            return detach();
+
+        proc_state ps{};
+        ps.uid = uid;
+        ps.ppid = ppid;
+        ps.is_spawner = spawner_map.count(ppid) != 0;
+        ps.listed_uid = listed_uid;
+        read_comm_buf(ppid, ps.ppid_comm, sizeof(ps.ppid_comm));
+        if (ps.is_spawner) {
+            ssprintf(path, sizeof(path), "/proc/%d/attr/current", ppid);
+            read_proc_file(path, ps.ppid_attr, sizeof(ps.ppid_attr));
+        }
+        if (auto zit = zygote_map.find(ppid); zit != zygote_map.end()) {
+            ps.ppid_ns = zit->second;
+        } else if (read_ns(ppid, &ps.ppid_ns) != 0) {
+            return detach();
+        }
+        it = proc_states.emplace(pid, ps).first;
+    }
+
+    proc_state &ps = it->second;
+
+    // Wait for SELinux context transition; skip webview_zygote only
+    if (!ps.selinux_done) {
+        if (!g_selinux_enabled) {
+            ps.selinux_done = true;
+        } else {
+            char attr[256];
+            ssprintf(path, sizeof(path), "/proc/%d/attr/current", pid);
+            if (read_proc_file(path, attr, sizeof(attr)) <= 0)
+                return detach();
+            if (str_contains(attr, "u:r:webview_zygote:s0"))
+                return detach();
+            if (str_contains(attr, "u:r:zygote:s0"))
+                return 0;
+            if (ps.is_spawner && ps.ppid_attr[0] != '\0' && strcmp(attr, ps.ppid_attr) == 0)
+                return 0;
+            ps.selinux_done = true;
+        }
+    }
+
+    // Require an isolated mount namespace before reverting
+    if (!ps.ns_isolated) {
+        struct stat ns_st{};
+        if (read_ns(pid, &ns_st) != 0)
+            return detach();
+        bool ns_shared = ino_equal(ns_st, ps.ppid_ns) ||
+                         (init_ns_valid && ino_equal(ns_st, init_ns));
+        if (!ns_shared) {
+            ps.ns_isolated = true;
+        } else {
+            char cmdline[1024]{};
+            char comm[32]{};
+            ssprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+            if (read_proc_file(path, cmdline, sizeof(cmdline)) < 0)
+                return detach();
+            read_comm_buf(pid, comm, sizeof(comm));
+            bool cmdline_ready = !is_placeholder_cmdline(cmdline);
+            bool comm_ready = !is_placeholder_comm(comm) && strcmp(comm, ps.ppid_comm) != 0;
+            if (cmdline_ready || (g_selinux_enabled && comm_ready)) {
+                LOGW("proc_monitor: skip [%s] PID=[%d] PPID=[%d] UID=[%d]\n",
+                     cmdline_ready ? cmdline : comm, pid, ps.ppid, ps.uid);
+                return detach();
+            }
+            return 0;
+        }
+    }
+
+    if (sulist_enabled.load() && !ps.listed_uid) {
+        char cmdline[1024]{};
+        char comm[32]{};
+        ssprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+        if (read_proc_file(path, cmdline, sizeof(cmdline)) < 0)
+            return detach();
+        read_comm_buf(pid, comm, sizeof(comm));
+        bool cmdline_ready = !is_placeholder_cmdline(cmdline);
+        bool comm_ready = !is_placeholder_comm(comm) && strcmp(comm, ps.ppid_comm) != 0;
+        const char *label = cmdline_ready ? cmdline : (comm_ready ? comm : "<unlisted>");
+        return apply_hide_decision(pid, ps.uid, false, label);
+    }
+
+    // Resolve via cmdline or SetThreadName comm
+    char cmdline[1024]{};
+    ssprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+    if (read_proc_file(path, cmdline, sizeof(cmdline)) < 0)
+        return detach();
+    if (!is_placeholder_cmdline(cmdline)) {
+        bool target = is_deny_target(ps.uid, cmdline, 95);
+        return apply_hide_decision(pid, ps.uid, target, cmdline);
+    }
+
+    char comm[32]{};
+    read_comm_buf(pid, comm, sizeof(comm));
+    if (!is_placeholder_comm(comm) && strcmp(comm, ps.ppid_comm) != 0) {
+        string matched;
+        int res = match_deny_target_by_comm(ps.uid, comm, matched);
+        if (res >= 0) {
+            const char *label = !matched.empty() ? matched.c_str() : comm;
+            return apply_hide_decision(pid, ps.uid, res == 1, label);
+        }
+    }
+
+    return 0;
 }
 
 // Follow the forks of a process that is already stopped by the tracer: used
@@ -579,18 +753,6 @@ static void new_zygote(int pid) {
 
 #define DETACH_AND_CONT { detach_pid(pid); continue; }
 
-static std::string get_content(int pid, const char *file) {
-    char buf[1024];
-    sprintf(buf, "/proc/%d/%s", pid, file);
-    FILE *fp = fopen(buf, "re");
-    if (fp) {
-        fgets(buf, sizeof(buf), fp);
-        fclose(fp);
-        return std::string(buf);
-    }
-    return std::string("");
-}
-
 void proc_monitor() {
     monitor_thread = (unsigned long) pthread_self();
 
@@ -608,10 +770,13 @@ void proc_monitor() {
     // Reset cached result
     zygote_map.clear();
     spawner_map.clear();
+    proc_states.clear();
+    init_ns_valid = (read_ns(1, &init_ns) == 0);
+    g_selinux_enabled = selinux_enabled();
+    cached_mgr_app_id = -1;
     spawner_found = false;
     attaches.reset();
     checked.reset();
-    allowed.reset();
 
     // Backup original mask
     sigset_t orig_mask;
@@ -722,49 +887,23 @@ void proc_monitor() {
             }
             xptrace(PTRACE_CONT, pid);
         } else if (signal == (SIGTRAP | 0x80)) {
-            do {
+            int init_uid = -1;
+            if (!checked[pid]) {
                 struct stat st{};
-                char path[128];
-                if (checked[pid]) goto CHECK_PROC;
-                sprintf(path, "/proc/%d", pid);
-                stat(path, &st);
+                char path[32];
+                ssprintf(path, sizeof(path), "/proc/%d", pid);
+                if (stat(path, &st) != 0)
+                    DETACH_AND_CONT;
                 PTRACE_LOG("UID=[%d]\n", st.st_uid);
-                if (st.st_uid == 0)
+                if (st.st_uid == 0) {
+                    xptrace(PTRACE_SYSCALL, pid);
                     continue;
-                if ((st.st_uid % 100000) >= 90000) {
-                    PTRACE_LOG("is isolated process\n");
-                    goto CHECK_PROC;
                 }
-
-                // With SuList every process must reach check_pid: the list
-                // decides per process, and unlisted ones are cleaned there.
-                if (sulist_enabled)
-                    goto CHECK_PROC;
-
-                // check if UID is on list
-                if (!is_uid_on_list(st.st_uid))
-                    goto DETACH_PROC;
-
-                CHECK_PROC:
-                    checked[pid] = true;
-                if (!allowed[pid] && (
-                        // app zygote
-                        str_contains(get_content(pid, "attr/current"), "u:r:app_zygote:s0") ||
-                        // until pre-initialized
-                        get_content(pid, "cmdline") == "<pre-initialized>"))
-                    allowed[pid] = true;
-
-                if (!allowed[pid])
-                    continue;
-
-                if (check_pid(pid))
-                    goto skip;
+                init_uid = (int) st.st_uid;
+                checked[pid] = true;
+            }
+            if (check_pid(pid, init_uid))
                 continue;
-
-                DETACH_PROC:
-                    detach_pid(pid);
-                goto skip;
-            } while (false);
             xptrace(PTRACE_SYSCALL, pid);
         } else if (signal == SIGSTOP) {
             // SIGSTOP is produced by ptrace
@@ -796,9 +935,6 @@ void proc_monitor() {
                     PTRACE_SYSCALL : PTRACE_CONT, pid, nullptr, signal);
             PTRACE_LOG("signal [%d]\n", signal);
         }
-
-        skip:
-            continue;
     }
 }
 
